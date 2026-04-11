@@ -1,16 +1,11 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
-	"fmt"
-	"instant-shop/internal/pubsub"
-	"instant-shop/internal/routing"
 	"log"
 	"os"
 
 	"github.com/joho/godotenv"
-	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/wagslane/go-rabbitmq"
 )
 
 var RabbitMQURL string
@@ -24,42 +19,58 @@ func init() {
 	if RabbitMQURL == "" {
 		log.Fatalf("RMQURL environment variable not set")
 	}
+}
 
+func FailOnError(err error, msg string) {
+	if err != nil {
+		log.Fatalf("%s: %s", msg, err)
+	}
 }
 
 func main() {
-	amqpConn, err := amqp.Dial(RabbitMQURL)
-	if err != nil {
-		log.Fatal("could not connect to rabbit server")
-	}
-	defer amqpConn.Close()
-	ch, _, err := pubsub.DeclareAndBind(
-		amqpConn, routing.Topic, "topic", "instant_shop_queue", routing.Test,
-		pubsub.SimpleQueueType{Durable: false},
+	// 1. Create a connection (reconnects automatically!)
+	conn, err := rabbitmq.NewConn(
+		RabbitMQURL,
+		rabbitmq.WithConnectionOptionsLogging,
 	)
-	if err != nil {
-		log.Fatalf("could not declare and bind queue: %v", err)
-	}
-	defer ch.Close()
+	FailOnError(err, "could not connect to rabbitmq")
+	defer conn.Close()
 
-	marshaled, err := json.Marshal("{test:test}")
-	if err != nil {
-		log.Fatalf("could not marshal: %v", err)
-	}
-
-	err = ch.PublishWithContext(
-		context.Background(),
-		routing.Topic,
-		fmt.Sprintf("%s.%s", routing.Test, "test"),
-		false, false,
-		amqp.Publishing{
-			ContentType: "application/json",
-			Body:        marshaled,
-		},
+	// 2. Initialize a consumer
+	consumer, err := rabbitmq.NewConsumer(
+		conn,
+		"instant_shop_queue", // Queue name
+		rabbitmq.WithConsumerOptionsRoutingKey("instant_shop"),
+		rabbitmq.WithConsumerOptionsExchangeName("events"),
+		rabbitmq.WithConsumerOptionsExchangeDeclare,
 	)
-	if err != nil {
-		log.Fatalf("could not publish: %v", err)
-	}
-	log.Println("published")
+	FailOnError(err, "could not create consumer")
+	defer consumer.Close()
 
+	// 3. Start consuming with a simple handler function
+	err = consumer.Run(func(d rabbitmq.Delivery) rabbitmq.Action {
+		log.Printf("Consumed message: %s", string(d.Body))
+
+		// Return rabbitmq.Ack to confirm, or rabbitmq.NackRequeue to retry
+		return rabbitmq.Ack
+	})
+	FailOnError(err, "could not start consuming")
+	log.Println("lissening")
+
+	publisher, err := rabbitmq.NewPublisher(
+		conn,
+		rabbitmq.WithPublisherOptionsLogging,
+		rabbitmq.WithPublisherOptionsExchangeName("events"),
+		rabbitmq.WithPublisherOptionsExchangeDeclare,
+	)
+	FailOnError(err, "could not create publisher")
+	defer publisher.Close()
+
+	err = publisher.Publish(
+		[]byte("hello, world"),
+		[]string{"instant_shop_queue"},
+		rabbitmq.WithPublishOptionsContentType("application/json"),
+		rabbitmq.WithPublishOptionsExchange("events"),
+	)
+	FailOnError(err, "could not publish message")
 }
